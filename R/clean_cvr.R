@@ -151,26 +151,39 @@ read_cvr <- function(path, type = NULL, state = NA_character_, county = NA_chara
 
   if (verbose) cli::cli_alert_info("Cleaning {.file {path}}")
 
-  if (type == "DELIM") {
-    # a wide CSV costs ~8 bytes per cell read whole; stream large ones
-    big <- stringr::str_detect(path, stringr::regex("\\.csv$", ignore_case = TRUE)) &&
-      isTRUE(file.size(path) > getOption("rcvr.chunk_bytes", 1e9))
-    pairs <- if (big) {
-      read_delim_chunked(path)
-    } else {
-      read_delim_cvr(path) |> pairs_from_delim(path)
+  # fread only warns when a row has the wrong field count ("Stopped early
+  # on line N") and returns the rows before it, so a malformed file would
+  # pass as a short county (Passaic NJ 2024: 3,531 of 204,153 ballots).
+  # Guarded here rather than in clean_cvr() so a read_cvr() result passed to
+  # clean_cvr(pairs = ) gets the same check.
+  pairs <- withCallingHandlers({
+    if (type == "DELIM") {
+      # a wide CSV costs ~8 bytes per cell read whole; stream large ones
+      big <- stringr::str_detect(path, stringr::regex("\\.csv$", ignore_case = TRUE)) &&
+        isTRUE(file.size(path) > getOption("rcvr.chunk_bytes", 1e9))
+      if (big) {
+        read_delim_chunked(path)
+      } else {
+        read_delim_cvr(path) |> pairs_from_delim(path)
+      }
+    } else if (type == "DELIM-MULTI") {
+      read_delim_multi_cvr(path) |> pairs_from_delim(path)
+    } else if (type == "JSON") {
+      p <- read_json_cvr(path)
+      # the manifests live in the (possibly temporary) export directory
+      attr(p, "rcvr_json_context") <- json_seed_context(path)
+      p
+    } else if (type == "XML") {
+      read_xml_cvr(path)
+    } else if (type == "SPECIAL") {
+      read_special_cvr(path, state, county)
     }
-  } else if (type == "DELIM-MULTI") {
-    pairs <- read_delim_multi_cvr(path) |> pairs_from_delim(path)
-  } else if (type == "JSON") {
-    pairs <- read_json_cvr(path)
-    # the manifests live in the (possibly temporary) export directory
-    attr(pairs, "rcvr_json_context") <- json_seed_context(path)
-  } else if (type == "XML") {
-    pairs <- read_xml_cvr(path)
-  } else if (type == "SPECIAL") {
-    pairs <- read_special_cvr(path, state, county)
-  }
+  }, warning = function(w) {
+    if (grepl("Stopped early on line", conditionMessage(w), fixed = TRUE)) {
+      cli::cli_abort(c("The CSV reader stopped early; later rows were not read.",
+                       "x" = conditionMessage(w)), class = "rcvr_truncated_read")
+    }
+  })
 
   # Windows-1252 names become UTF-8 before the string clean-up below
   pairs <- fix_encoding(pairs)
@@ -236,18 +249,7 @@ clean_cvr <- function(
   }
 
   if (is.null(pairs)) {
-    # fread only warns when a row has the wrong field count ("Stopped early
-    # on line N") and returns the rows before it, so a malformed file would
-    # pass as a short county (Passaic NJ 2024: 3,531 of 204,153 ballots)
-    pairs <- withCallingHandlers(
-      read_cvr(path, type = type, state = state, county = county, verbose = verbose),
-      warning = function(w) {
-        if (grepl("Stopped early on line", conditionMessage(w), fixed = TRUE)) {
-          cli::cli_abort(c("The CSV reader stopped early; later rows were not read.",
-                           "x" = conditionMessage(w)), class = "rcvr_truncated_read")
-        }
-      }
-    )
+    pairs <- read_cvr(path, type = type, state = state, county = county, verbose = verbose)
   } else {
     assert_pairs(pairs)
   }

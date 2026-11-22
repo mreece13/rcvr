@@ -4,17 +4,72 @@ xml_chr <- function(node, xpath) {
   if (inherits(hit, "xml_missing")) NA_character_ else xml2::xml_text(hit)
 }
 
-# resolve one option node to the candidate it marks, or NULL if unmarked.
-# A marked option with write-in markup is "WRITEIN" whether or not the
-# write-in text was transcribed (Hart exports an empty <Text/> for an
-# unresolved write-in); a marked option with neither a Name nor write-in
-# markup is NA, which read_xml_cvr() aborts on.
-xml_option <- function(opt) {
-  if (!identical(xml_chr(opt, "./Value"), "1")) return(NULL)
-  if (!inherits(xml2::xml_find_first(opt, "./WriteInData"), "xml_missing")) {
-    return("WRITEIN")
+# the file's bytes with every default namespace declaration (xmlns="...")
+# removed, so the paths below need no prefix. Same tree as
+# xml2::xml_ns_strip() after parsing, which walks every node from R and was a
+# quarter of a sheet's read time. Prefixed declarations (xmlns:xsi) stay.
+# Bytes, not text, so read_xml() still honours the declared encoding.
+xml_read_stripped <- function(path) {
+  b <- readBin(path, "raw", file.size(path))
+  # a UTF-16 file has NUL bytes, which rawToChar() cannot hold: parse and
+  # strip the slow way
+  if (any(b == as.raw(0))) {
+    x <- xml2::read_xml(path)
+    xml2::xml_ns_strip(x)
+    return(x)
   }
-  xml_chr(opt, "./Name")
+  s <- rawToChar(b)
+  if (grepl("xmlns", s, fixed = TRUE, useBytes = TRUE)) {
+    b <- charToRaw(gsub("\\s+xmlns\\s*=\\s*(\"[^\"]*\"|'[^']*')", "", s, perl = TRUE, useBytes = TRUE))
+  }
+  xml2::read_xml(b)
+}
+
+# one row per marked option of each contest, in document order.
+#
+# Every XPath runs once over the whole nodeset instead of once per option or
+# contest: per-node calls from
+# R were ~95% of read time on large Hart exports (Tarrant TX 2020: 15.8 ms per
+# sheet, of which 0.7 ms is parsing).
+#
+#   - an option is marked when its first <Value> is "1"; a marked option with
+#     <WriteInData> is "WRITEIN" whether or not the write-in text was
+#     transcribed (Hart exports an empty <Text/> for an unresolved write-in),
+#     otherwise its first <Name> (NA if none, which read_xml_cvr() aborts on
+#     -- never confused with "no marks")
+#   - a contest with <Overvoted> is one "overvote" row, as in read_json_cvr()
+#   - a contest with no marked option is one "undervote" row
+xml_contest_rows <- function(contests) {
+  n_con <- length(contests)
+  if (n_con == 0) {
+    return(list(contest = character(0), raw_candidate = character(0),
+                contest_id = character(0)))
+  }
+  opt_xpath <- "./Options/Option | ./Options[not(Option)][Value]"
+  name <- xml2::xml_text(xml2::xml_find_first(contests, "./Name"))
+  id <- xml2::xml_text(xml2::xml_find_first(contests, "./Id"))
+  over <- xml2::xml_find_lgl(contests, "boolean(./Overvoted)")
+  n_opt <- as.integer(xml2::xml_find_num(contests, paste0("count(", opt_xpath, ")")))
+
+  # each option sits under exactly one contest and both come back in
+  # document order, so the flattened options line up with rep(contest, n_opt)
+  opts <- xml2::xml_find_all(contests, opt_xpath)
+  stopifnot(length(opts) == sum(n_opt))
+  con_of <- rep.int(seq_len(n_con), n_opt)
+  value <- xml2::xml_text(xml2::xml_find_first(opts, "./Value"))
+  marked <- !is.na(value) & value == "1"
+  writein <- xml2::xml_find_lgl(opts, "boolean(./WriteInData)")
+  cand <- ifelse(writein, "WRITEIN", xml2::xml_text(xml2::xml_find_first(opts, "./Name")))
+
+  m_con <- con_of[marked]
+  m_cand <- cand[marked]
+  keep <- !over[m_con]
+  under <- !over & !(seq_len(n_con) %in% m_con)
+  idx <- c(m_con[keep], which(over), which(under))
+  rc <- c(m_cand[keep], rep("overvote", sum(over)), rep("undervote", sum(under)))
+  o <- order(idx, method = "radix")
+  idx <- idx[o]
+  list(contest = name[idx], raw_candidate = as.character(rc[o]), contest_id = id[idx])
 }
 
 # parse one ballot XML file into long rows
@@ -34,57 +89,29 @@ xml_option <- function(opt) {
 # Both are read with the same XPath union. The default namespace is
 # stripped first so the paths need no prefix.
 xml_ballot <- function(path, i) {
-  x <- xml2::read_xml(path)
-  xml2::xml_ns_strip(x)
+  x <- xml_read_stripped(path)
 
   # PrecinctSplit is optional; a ballot without one gets an NA precinct,
   # matching the pairs contract, rather than crashing the whole directory
   precinct <- xml_chr(x, "/*/PrecinctSplit/Name")
 
   contests <- xml2::xml_find_all(x, "/*/Contests/Contest | /*/Contests[Name]")
+  rows <- xml_contest_rows(contests)
+  contest <- rows$contest
+  raw_candidate <- rows$raw_candidate
+  contest_id <- rows$contest_id
 
-  rows <- lapply(contests, function(con) {
-    contest <- xml_chr(con, "./Name")
-    contest_id <- xml_chr(con, "./Id")
-
-    options <- xml2::xml_find_all(con, "./Options/Option | ./Options[not(Option)][Value]")
-    resolved <- lapply(options, xml_option)
-    # NULL is an unmarked option (it cast no vote, drop it); NA is a *marked*
-    # option we cannot identify, kept so read_xml_cvr() can abort on it and
-    # it is never confused with "no marks", which collapses to "undervote"
-    resolved <- resolved[!vapply(resolved, is.null, logical(1))]
-    marked <- as.character(unlist(resolved))
-
-    if (!inherits(xml2::xml_find_first(con, "./Overvoted"), "xml_missing")) {
-      # an overvoted contest counts for no candidate, as in read_json_cvr()
-      marked <- "overvote"
-    } else if (length(marked) == 0) {
-      # no marked option (Undervotes, or every option unmarked)
-      marked <- "undervote"
-    }
-
-    list(contest = rep(contest, length(marked)), raw_candidate = marked,
-         contest_id = rep(contest_id, length(marked)))
-  })
-
-  contest <- unlist(lapply(rows, `[[`, "contest"), use.names = FALSE)
-  raw_candidate <- unlist(lapply(rows, `[[`, "raw_candidate"), use.names = FALSE)
-  contest_id <- unlist(lapply(rows, `[[`, "contest_id"), use.names = FALSE)
-  if (is.null(contest)) {
-    contest <- character(0)
-    raw_candidate <- character(0)
-    contest_id <- character(0)
-  }
-
-  out <- tibble::tibble(
-    cvr_id = rep(as.integer(i), length(contest)),
-    precinct = rep(precinct, length(contest)),
+  # new_tibble() skips tibble()'s per-call checks, ~17% of a sheet's time
+  n <- length(contest)
+  out <- tibble::new_tibble(list(
+    cvr_id = rep(as.integer(i), n),
+    precinct = rep(precinct, n),
     contest = stringr::str_replace_all(contest, stringr::fixed("\n"), " "),
     raw_candidate = stringr::str_replace_all(raw_candidate, stringr::fixed("\n"), " "),
-    raw_party = NA_character_,
-    rank = NA_integer_,
+    raw_party = rep(NA_character_, n),
+    rank = rep(NA_integer_, n),
     contest_id = contest_id
-  )
+  ), nrow = n)
   # where the sheet sits in the scan, for hart_ballot_ids()
   attr(out, "rcvr_sheet") <- c(
     batch = xml_chr(x, "/*/BatchNumber"),
