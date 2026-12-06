@@ -502,9 +502,14 @@ read_csv_ragged <- function(path, n = Inf) {
   used <- vapply(raw, function(x) any(!is.na(x) & x != ""), logical(1))
   width <- max(c(0L, which(used)))
   if (width < ncol(raw) && sep == ",") {
-    bare <- if (validUTF8(line)) strsplit(line, ",(?! )", perl = TRUE)[[1]] else character(0)
+    # byte-wise, so a header that is not valid UTF-8 is re-split too (St
+    # Johns FL 2020: a Windows-1252 "Muñiz" beside two unquoted "Port,
+    # Waterway and Beach Group N" names, which otherwise shift every later
+    # column two contests to the right)
+    bare <- strsplit(line, ",(?! )", perl = TRUE, useBytes = TRUE)[[1]]
     if (length(bare) %in% c(width, width + 1L) && length(bare) < ncol(raw)) {
-      bare <- gsub('^"|"$', "", bare)
+      bare <- gsub('^"|"$', "", bare, useBytes = TRUE)
+      Encoding(bare) <- "unknown"
       keep <- seq_len(length(bare))
       raw <- raw[, keep, with = FALSE]
       data.table::setnames(raw, bare)

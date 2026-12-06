@@ -381,3 +381,19 @@ test_that("a CSV header that is not valid UTF-8 is still read (Okaloosa FL)", {
   expect_equal(length(unique(pairs$cvr_id)), 2L)
   expect_equal(length(unique(pairs$contest)), 2L)
 })
+
+test_that("a header that is not valid UTF-8 is re-split on bare commas (St Johns FL)", {
+  path <- withr::local_tempfile(fileext = ".csv")
+  con <- file(path, "wb")
+  writeBin(c(
+    charToRaw("Cast Vote Record,Precinct,Retention Mu"), as.raw(0xf1),
+    charToRaw("iz,Port, Waterway Group 2,Port, Waterway Group 4,Amendment 1,Amendment 2\n"),
+    charToRaw("1,P1,Yes,Ann,Bob,Yes,,,\n2,P1,No,Cal,Dee,,No,,\n")
+  ), con)
+  close(con)
+  pairs <- read_cvr(path, type = "delim")
+  got <- function(id, contest) pairs$raw_candidate[pairs$cvr_id == id & pairs$contest == contest]
+  expect_equal(got(1, "Port, Waterway Group 4"), "Bob")
+  expect_equal(got(1, "Amendment 1"), "Yes")
+  expect_equal(got(2, "Amendment 2"), "No")
+})
